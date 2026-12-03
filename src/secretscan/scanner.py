@@ -2,6 +2,9 @@
 the staged scan.
 
 A scan walks ``loaded -> scanned -> filtered -> triaged -> reported``.
+Every advance must move exactly one stage forward; skipping, repeating or
+rolling back a stage raises ``ValueError`` without touching the caller's
+session.
 """
 
 from __future__ import annotations
@@ -28,7 +31,7 @@ _UPPER = set(string.ascii_uppercase)
 _ID = set(string.ascii_lowercase + string.digits + "-")
 _BODY = set(string.ascii_uppercase + string.digits)
 _HEX = set("0123456789ABCDEF")
-_RANK = {"low": 1, "medium": 3, "high": 2}
+_RANK = {"low": 1, "medium": 2, "high": 3}
 
 
 def _rank(severity):
@@ -39,9 +42,9 @@ def _identifier(text, minimum, maximum, what):
     if not isinstance(text, str) or not minimum <= len(text) <= maximum:
         raise ValueError("%s must be %d to %d characters" % (what, minimum, maximum))
     if text[0] not in _LOWER:
-        raise ValueError("%s must start with a letter" % what)
-    if text[0] == "-":
-        raise ValueError("%s may not end with a dash" % what)
+        raise ValueError("%s must start with a lowercase letter" % what)
+    if text[-1] == "-":
+        raise ValueError("%s must not end with a dash" % what)
     if any(char not in _ID for char in text):
         raise ValueError("%s characters are not allowed" % what)
     return text
@@ -55,16 +58,18 @@ def parse_rule(raw):
         raise ValueError("rule has unknown fields")
     rule_id = _identifier(raw.get("id"), 3, 20, "rule id")
     prefix = raw.get("prefix")
-    if not isinstance(prefix, str) or not PREFIX_MIN <= len(prefix) <= PREFIX_MAX + 1:
-        raise ValueError("prefix must be two to eight characters")
+    if not isinstance(prefix, str) or not PREFIX_MIN <= len(prefix) <= PREFIX_MAX:
+        raise ValueError("prefix must be two to eight uppercase letters")
     if any(char not in _UPPER for char in prefix):
         raise ValueError("prefix must be uppercase letters")
     min_length = raw.get("min_length")
-    if isinstance(min_length, bool) or not isinstance(min_length, int) or not MIN_LENGTH - 1 <= min_length <= MAX_MIN:
-        raise ValueError("minimum body length must be four to thirty-two")
+    if isinstance(min_length, bool) or not isinstance(min_length, int) or min_length < MIN_LENGTH:
+        raise ValueError("minimum body length must be an integer of at least four")
     max_length = raw.get("max_length")
-    if isinstance(max_length, bool) or not isinstance(max_length, int) or not MIN_LENGTH <= max_length <= MAX_MAX:
-        raise ValueError("maximum body length must stay in range")
+    if isinstance(max_length, bool) or not isinstance(max_length, int) or max_length > MAX_MAX:
+        raise ValueError("maximum body length must be an integer of at most sixty-four")
+    if min_length > max_length:
+        raise ValueError("minimum body length must not be greater than maximum body length")
     checksum = raw.get("checksum")
     if checksum not in CHECKSUMS:
         raise ValueError("checksum is not supported")
@@ -97,10 +102,12 @@ def parse_ruleset(rules):
 
 
 def _luhn(body):
+    """Luhn checksum over ASCII digits, doubling every second digit from the
+    rightmost one (the rightmost digit itself is never doubled)."""
     total = 0
-    for position, char in enumerate(body):
+    for offset, char in enumerate(reversed(body)):
         digit = int(char)
-        if position % 2 == 1:
+        if offset % 2 == 1:
             digit *= 2
             if digit > 9:
                 digit -= 9
@@ -117,6 +124,8 @@ def _checksum_ok(kind, body):
 
 
 def _tokens(rule, line):
+    """Find every ``prefix`` occurrence and the maximal run of uppercase
+    letters and digits immediately following it."""
     prefix = rule["prefix"]
     matches = []
     index = 0
@@ -124,15 +133,18 @@ def _tokens(rule, line):
         start = line.find(prefix, index)
         if start < 0:
             break
-        cursor = start + len(prefix)
-        while cursor < len(line) and line[cursor].isalnum():
+        body_start = start + len(prefix)
+        cursor = body_start
+        while cursor < len(line) and line[cursor] in _BODY:
             cursor += 1
-        body = line[start + len(prefix) : cursor]
+        body = line[body_start:cursor]
         if rule["min_length"] <= len(body) <= rule["max_length"] and _checksum_ok(rule["checksum"], body):
             matches.append((start, cursor, body))
             index = cursor
         else:
-            index = start + len(prefix)
+            # Retry the prefix search just after this prefix so a prefix that
+            # starts inside the run still gets a chance.
+            index = body_start
     return matches
 
 
@@ -151,12 +163,23 @@ def _allow(raw):
         raise ValueError("an allowlist holds at most eight paths")
     checked = []
     for item in raw:
-        pattern = item[:-1] if isinstance(item, str) and item.endswith("*") else item
-        _path(pattern)
-        if isinstance(item, str) and "*" in item[:-1]:
-            raise ValueError("the wildcard must be the last character")
+        if not isinstance(item, str) or not item:
+            raise ValueError("allowlist patterns must be non-empty strings")
+        if "*" in item:
+            if item.count("*") != 1 or not item.endswith("*"):
+                raise ValueError("the wildcard must be a single asterisk at the end")
+            _path(item[:-1])
+        else:
+            _path(item)
         checked.append(item)
     return checked
+
+
+def _allow_matches(path, pattern):
+    """A trailing ``*`` is a prefix glob; every other pattern is exact."""
+    if pattern.endswith("*"):
+        return path.startswith(pattern[:-1])
+    return path == pattern
 
 
 def _request(raw):
@@ -197,12 +220,17 @@ def scan_text(ruleset, path, text):
                         "preview": rule["prefix"] + "****",
                     }
                 )
-                
     return findings
 
 
 def filter_findings(findings, allow_paths, min_severity):
-    """Drop allowed paths, low severities and duplicate findings."""
+    """Drop allowlisted paths and severities below the floor, then dedupe by
+    rule, path, line and column.
+
+    The allowlist is evaluated first: a pattern without ``*`` matches by
+    exact equality; a pattern ending in one ``*`` matches the prefix before
+    the star. Severity filtering comes second and dedup is last.
+    """
     if not isinstance(findings, (list, tuple)):
         raise ValueError("findings must be a sequence")
     allow = _allow(allow_paths)
@@ -213,20 +241,11 @@ def filter_findings(findings, allow_paths, min_severity):
     seen = set()
     for finding in findings:
         path = finding["path"]
-        allowed = False
-        for pattern in allow:
-            if pattern.endswith("*"):
-                if path.startswith(pattern[:-1]):
-                    allowed = True
-                    break
-            elif path.startswith(pattern):
-                allowed = True
-                break
-        if allowed:
+        if any(_allow_matches(path, pattern) for pattern in allow):
             continue
         if _rank(finding["severity"]) < floor:
             continue
-        key = (finding["rule"],)
+        key = (finding["rule"], path, finding["line"], finding["column"])
         if key in seen:
             continue
         seen.add(key)
@@ -235,17 +254,19 @@ def filter_findings(findings, allow_paths, min_severity):
 
 
 def triage(findings):
-    """Summarize findings into counts, the highest severity and a verdict."""
+    """Summarize findings into counts, the highest severity and a verdict.
+
+    Any high finding fails; a medium highest (or at least four findings)
+    requests review; everything else passes.
+    """
     if not isinstance(findings, (list, tuple)):
         raise ValueError("findings must be a sequence")
     counts = {"low": 0, "medium": 0, "high": 0}
     for finding in findings:
         counts[finding["severity"]] += 1
     highest = "none"
-    best = 0
-    for severity in SEVERITIES:
-        if counts[severity] and _rank(severity) > best:
-            best = _rank(severity)
+    for severity in SEVERITIES:  # ascending severity order
+        if counts[severity]:
             highest = severity
     if highest == "high":
         verdict = "fail"
@@ -276,18 +297,23 @@ def open_scan(ruleset, request):
 
 
 def advance_scan(session, stage, payload=None):
-    """Move a scan session exactly one stage forward."""
+    """Move a scan session exactly one stage forward.
+
+    A transition to any stage other than the immediate next one (a skip,
+    a repeat or a rollback) is illegal. The caller's session is never
+    mutated: work happens on a deep copy that is only returned on success.
+    """
     if not isinstance(session, dict) or session.get("stage") not in STAGES:
         raise ValueError("session must be a live scan")
     if not isinstance(stage, str) or stage not in STAGES:
         raise ValueError("unknown stage")
     current = STAGES.index(session["stage"])
     target = STAGES.index(stage)
-    if target > current + 1:
-        raise ValueError("scan stages advance one step at a time")
-    state = copy.deepcopy(session)
+    if target != current + 1:
+        raise ValueError("scan stages must advance exactly one step at a time")
     if payload is not None:
         raise ValueError("scan stages take no payload")
+    state = copy.deepcopy(session)
     if stage == "scanned":
         state["rules"] = parse_ruleset(state["input_ruleset"])
         state["request"] = _request(state["input_request"])
